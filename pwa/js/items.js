@@ -383,6 +383,17 @@ export function setFilter(type, value) {
   render();
 }
 
+// Fields that mark a list as changed locally (see listHasPendingEdit in
+// cloud.js), so a pull can't overwrite the change before it's pushed. On a
+// rename, remember every name the cloud may still hold so the push removes it.
+function _listEditStamp(list, newName = list?.name) {
+  const stamp = { localEditAt: new Date().toISOString() };
+  if (list && newName !== list.name) {
+    stamp.formerNames = [...new Set([...(list.formerNames || []), list.name])].filter(n => n !== newName);
+  }
+  return stamp;
+}
+
 export async function doCreateList(type) {
   const name = document.getElementById('list-name')?.value?.trim();
   if (!name) { showToast('Please enter a name', 'error'); return; }
@@ -407,7 +418,7 @@ export async function doCreateList(type) {
   }
   closeModal();
   const optionsJson = type === 'smart' ? serialiseListOptions() : null;
-  const id = await db.lists.add({ name, type, query, isTag, tagName, optionsJson, createdAt: new Date().toISOString() });
+  const id = await db.lists.add({ name, type, query, isTag, tagName, optionsJson, createdAt: new Date().toISOString(), ..._listEditStamp() });
   await loadData();
   if (type === 'smart') rebuildTagCache(id);
   await markDirty(`list created: "${name}"`);
@@ -465,7 +476,7 @@ export async function doSaveOverList(id) {
   }
   closeModal();
   const optionsJson = serialiseListOptions();
-  await db.lists.update(id, { name, query, isTag, tagName, optionsJson });
+  await db.lists.update(id, { name, query, isTag, tagName, optionsJson, ..._listEditStamp(await db.lists.get(id), name) });
   await loadData();
   rebuildTagCache(id);
   await markDirty(`list updated: "${name}"`);
@@ -489,7 +500,7 @@ export async function deleteList(id) {
   state.activeTagIds = state.activeTagIds.filter(tid => tid !== id);
   await loadData();
   await markDirty(`list deleted: "${list?.name}"`);
-  if (list) await deleteListFromSupabase(list.name);
+  if (list) await deleteListFromSupabase(list.name, ...(list.formerNames || []));
   render();
 }
 
@@ -516,7 +527,7 @@ export async function doEditList(id) {
     return;
   }
 
-  await db.lists.update(id, updates);
+  await db.lists.update(id, { ...updates, ..._listEditStamp(await db.lists.get(id), name) });
   closeModal();
   await loadData();
   await markDirty(`list edited: "${name}"`);
@@ -531,6 +542,7 @@ export async function toggleItemList(itemId, listId) {
   } else {
     await db.item_lists.add({ itemId, listId });
   }
+  await db.lists.update(listId, _listEditStamp());
   await loadData();
   await markDirty('item list membership changed');
   // Sync to Supabase

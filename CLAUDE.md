@@ -11,7 +11,7 @@ bookmarklet (manual), or the Chrome extension. RSS feed sync is legacy — Reddi
 on Nov 13, 2026 and has refused unauthenticated `.json` since May 28, 2026 ("logged-in
 and authenticated access won't be impacted").
 
-**Live URL:** https://reddivault.vercel.app · **Current version:** v0.10.0.1 (userscript 1.1.0)
+**Live URL:** https://reddivault.vercel.app · **Current version:** v0.10.0.2 (userscript 1.1.0)
 
 ---
 
@@ -47,7 +47,11 @@ and authenticated access won't be impacted").
    `item.localEditAt` with an ISO timestamp (client clock). `syncFromSupabase` and
    `deltaPullBeforePush` must skip overwriting any item whose `localEditAt` is newer
    than the pull's start time (both on the client clock), so an in-flight pull can't
-   clobber a fresh edit.
+   clobber a fresh edit. **Lists** use a stricter guard, because `pushListsToSupabase`
+   pulls *before* it pushes: every list change (create, edit, rename, save-over,
+   membership toggle) stamps `list.localEditAt`; a successful list push stamps
+   `list.syncedAt`; while `listHasPendingEdit(list)` (`localEditAt > syncedAt`) no pull
+   may overwrite, delete or re-membership that list (`mergeRemoteLists` in cloud.js).
 8. **iOS quirks.** `font-size: 16px` on all inputs (prevents zoom-on-focus); viewport
    pinch-zoom lock is user-controllable (`state.disableZoom`). The bookmarklet string
    must stay quote-free (no double quotes, no backticks, no inline `onclick`, and no
@@ -308,6 +312,12 @@ Manual render cycle, everything writes `innerHTML`:
   remain.
 - `pushListsToSupabase()` — upserts lists, rebuilds `reddit_item_lists` per list, and
   always touches the parent list's `updated_at` when memberships change (so delta sees it).
+  Every push therefore bumps every list's `updated_at`, which is why the next pre-push
+  pull sees all lists as changed and the pending-edit guard (Hard Rule 7) is essential.
+  Lists are keyed by **name** across devices: a rename records `list.formerNames`, the
+  push deletes those old cloud rows, and pulls don't re-add them meanwhile.
+  `deleteListFromSupabase(...names)` deletes the cloud rows *before* its pull, so the
+  pull can't resurrect the list.
 - `syncFromSupabase()` — delta pull via `updated_at=gt.{lastSync}`; full scan on first
   run. `lastSync` is recorded at pull-*start* so rows modified during a slow pull aren't
   missed. Static-list memberships reconcile per-list only for lists whose `updated_at`
