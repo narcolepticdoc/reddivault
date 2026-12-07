@@ -355,42 +355,11 @@ export async function syncFromSupabase() {
 
       if (!isDelta) {
         // Full sync: reconcile all lists against remote
-        const allRemoteLists = changedLists;
-        for (const l of allRemoteLists) {
-          const exists = await db.lists.where('name').equals(l.name).first();
-          if (!exists) {
-            await db.lists.add({ name: l.name, type: l.type, query: l.query || '', isTag: l.is_tag || false, tagName: l.tag_name || '', optionsJson: l.options_json || null, createdAt: l.created_at });
-          } else {
-            await db.lists.update(exists.id, { type: l.type, query: l.query || '', isTag: l.is_tag || false, tagName: l.tag_name || '', optionsJson: l.options_json || null });
-          }
-        }
-        const remoteNames = new Set(allRemoteLists.map(l => l.name));
-        const localLists = await db.lists.toArray();
-        for (const l of localLists) {
-          if (!remoteNames.has(l.name)) {
-            await db.lists.delete(l.id);
-            await db.item_lists.where('listId').equals(l.id).delete();
-          }
-        }
+        await mergeRemoteLists(changedLists, new Set(changedLists.map(l => l.name)), 'syncFromSupabase');
       } else if (changedLists.length > 0) {
         // Delta: only upsert the lists that changed; deletions detected by checking all remote names
         const allRemoteLists = await supabaseFetch('/reddit_lists?select=name');
-        const remoteNames = new Set(allRemoteLists.map(l => l.name));
-        for (const l of changedLists) {
-          const exists = await db.lists.where('name').equals(l.name).first();
-          if (!exists) {
-            await db.lists.add({ name: l.name, type: l.type, query: l.query || '', isTag: l.is_tag || false, tagName: l.tag_name || '', optionsJson: l.options_json || null, createdAt: l.created_at });
-          } else {
-            await db.lists.update(exists.id, { type: l.type, query: l.query || '', isTag: l.is_tag || false, tagName: l.tag_name || '', optionsJson: l.options_json || null });
-          }
-        }
-        const localLists = await db.lists.toArray();
-        for (const l of localLists) {
-          if (!remoteNames.has(l.name)) {
-            await db.lists.delete(l.id);
-            await db.item_lists.where('listId').equals(l.id).delete();
-          }
-        }
+        await mergeRemoteLists(changedLists, new Set(allRemoteLists.map(l => l.name)), 'syncFromSupabase');
       }
 
       // Reconcile memberships only for lists that changed.
@@ -401,13 +370,15 @@ export async function syncFromSupabase() {
         const freshLists = await db.lists.toArray();
         const allLocalItems = await db.items.toArray();
 
-        // Determine which static lists need membership reconciliation
-        const listsToReconcile = !isDelta
+        // Determine which static lists need membership reconciliation.
+        // Lists with unpushed local changes keep their local memberships.
+        const listsToReconcile = (!isDelta
           ? freshLists.filter(l => l.type === 'static')
           : changedLists
               .filter(l => l.type === 'static')
               .map(l => freshLists.find(fl => fl.name === l.name))
-              .filter(Boolean);
+              .filter(Boolean)
+        ).filter(l => !listHasPendingEdit(l));
 
         for (const list of listsToReconcile) {
           const remoteMembers = await supabaseFetch(
@@ -460,9 +431,11 @@ export async function syncFromSupabase() {
     _retryCount = 0;
     if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
     await loadData();
-    // Keep the dirty flag honest: items that never reached the cloud still
-    // need a push — a pull must not silently clear them out of the queue.
-    const unsynced = state.items.some(i => !i.syncedAt && !i.isPermanentlyDeleted);
+    // Keep the dirty flag honest: items that never reached the cloud, and lists
+    // with unpushed edits, still need a push — a pull must not silently clear
+    // them out of the queue.
+    const unsynced = state.items.some(i => !i.syncedAt && !i.isPermanentlyDeleted)
+      || state.lists.some(listHasPendingEdit);
     state.localDirty = unsynced;
     await db.config.put({ key: 'localDirty', value: unsynced });
     if (unsynced) scheduleRetry();
@@ -557,40 +530,17 @@ export async function deltaPullBeforePush() {
     const remoteLists = await supabaseFetch(`/reddit_lists?select=*${deltaFilter}`);
     if (remoteLists && remoteLists.length > 0) {
       syncLog(`deltaPullBeforePush: merging ${remoteLists.length} remote list(s)`);
-      for (const l of remoteLists) {
-        const existing = state.lists.find(loc => loc.name === l.name);
-        if (!existing) {
-          await db.lists.add({
-            name: l.name, type: l.type, query: l.query || '',
-            isTag: l.is_tag || false, tagName: l.tag_name || '',
-            optionsJson: l.options_json || null,
-            createdAt: l.created_at,
-          });
-        } else {
-          await db.lists.update(existing.id, {
-            type: l.type, query: l.query || '',
-            isTag: l.is_tag || false, tagName: l.tag_name || '',
-            optionsJson: l.options_json || null,
-          });
-        }
-      }
-      // Check for deletions — any local list not on the remote should be removed
+      // Deletions: any local list not on the remote is removed (unless it has
+      // unpushed local changes — the push that follows will create it).
       const allRemoteNames = await supabaseFetch('/reddit_lists?select=name');
-      const remoteNameSet = new Set(allRemoteNames.map(l => l.name));
-      const localLists = await db.lists.toArray();
-      for (const l of localLists) {
-        if (!remoteNameSet.has(l.name)) {
-          await db.lists.delete(l.id);
-          await db.item_lists.where('listId').equals(l.id).delete();
-        }
-      }
+      await mergeRemoteLists(remoteLists, new Set(allRemoteNames.map(l => l.name)), 'deltaPullBeforePush');
       // Reconcile memberships for changed static lists
       await loadData();
       const freshLists = await db.lists.toArray();
       const allLocalItems = await db.items.toArray();
       for (const rl of remoteLists.filter(l => l.type === 'static')) {
         const local = freshLists.find(fl => fl.name === rl.name);
-        if (!local) continue;
+        if (!local || listHasPendingEdit(local)) continue;
         const remoteMembers = await supabaseFetch(
           `/reddit_item_lists?list_name=eq.${encodeURIComponent(rl.name)}&select=reddit_id`
         );
@@ -683,11 +633,60 @@ export async function pushInBatches(items, batchSize = 200) {
   if (ok) await markClean();
 }
 
+// ─── LIST PENDING-EDIT GUARD ─────────────────────────────────────────────────
+// Every local list change (create, edit, rename, save-over, membership toggle)
+// stamps list.localEditAt; a successful pushListsToSupabase stamps
+// list.syncedAt with the time it read the lists (both client clock). A list
+// whose localEditAt is newer than its syncedAt has changes the cloud hasn't
+// seen. Pulls must leave such a list alone — fields, memberships and
+// existence: pushListsToSupabase pulls *before* it pushes, and every push
+// bumps every list's updated_at, so that pull would otherwise copy the stale
+// cloud row over the edit and the push would upload the stale copy.
+export function listHasPendingEdit(l) {
+  return !!l?.localEditAt && (!l.syncedAt || l.localEditAt > l.syncedAt);
+}
+
+// Merges remote list rows into IndexedDB, keyed by name. remoteLists: rows to
+// upsert; remoteNames: every list name on the cloud (local lists missing from
+// it are deleted). Lists with pending edits are kept as they are, and a remote
+// row still carrying a name we renamed away from (list.formerNames, removed
+// from the cloud by the next push) isn't re-added.
+async function mergeRemoteLists(remoteLists, remoteNames, logPrefix) {
+  const renamedAway = new Set(
+    (await db.lists.toArray()).filter(listHasPendingEdit).flatMap(l => l.formerNames || [])
+  );
+  for (const l of remoteLists) {
+    const fields = {
+      type: l.type, query: l.query || '',
+      isTag: l.is_tag || false, tagName: l.tag_name || '',
+      optionsJson: l.options_json || null,
+    };
+    const local = await db.lists.where('name').equals(l.name).first();
+    if (!local) {
+      if (renamedAway.has(l.name)) continue;
+      await db.lists.add({ name: l.name, ...fields, createdAt: l.created_at });
+    } else if (listHasPendingEdit(local)) {
+      syncLog(`${logPrefix}: keeping unpushed local changes to list "${l.name}"`);
+    } else {
+      await db.lists.update(local.id, fields);
+    }
+  }
+  for (const l of await db.lists.toArray()) {
+    if (!remoteNames.has(l.name) && !listHasPendingEdit(l)) {
+      await db.lists.delete(l.id);
+      await db.item_lists.where('listId').equals(l.id).delete();
+    }
+  }
+}
+
 export async function pushListsToSupabase(skipPull = false) {
   if (!state.supabaseUrl || !state.supabaseKey) return;
   if (!skipPull) await deltaPullBeforePush();
   syncLog('pushListsToSupabase: starting');
   try {
+    // Lists are marked synced as of this read; an edit made while the push is
+    // in flight has a later localEditAt and stays pending for the next push.
+    const snapshotAt = new Date().toISOString();
     const lists = await db.lists.toArray();
     const itemLists = await db.item_lists.toArray();
     const allItems = await db.items.toArray();
@@ -723,6 +722,30 @@ export async function pushListsToSupabase(skipPull = false) {
       );
       syncLog(`pushListsToSupabase: memberships pushed for "${list.name}" (${memberRedditIds.length} members)`);
     }
+
+    // Renamed lists: the new name is upserted above; remove the old name's row
+    // and memberships from the cloud — unless a local list uses that name again.
+    const localNames = new Set(lists.map(l => l.name));
+    for (const list of lists) {
+      for (const old of list.formerNames || []) {
+        if (localNames.has(old)) continue;
+        await supabaseFetch(`/reddit_item_lists?list_name=eq.${encodeURIComponent(old)}`, 'DELETE', null);
+        await supabaseFetch(`/reddit_lists?name=eq.${encodeURIComponent(old)}`, 'DELETE', null);
+        syncLog(`pushListsToSupabase: removed old name "${old}" (renamed to "${list.name}")`);
+      }
+    }
+
+    // Everything read at snapshotAt is on the cloud now: clear the pending state
+    // (keeping any rename made since the snapshot for the next push).
+    const sentFormerNames = new Map(lists.map(l => [l.id, l.formerNames || []]));
+    await db.lists.where(':id').anyOf([...sentFormerNames.keys()]).modify(l => {
+      l.syncedAt = snapshotAt;
+      if (l.formerNames) {
+        const sent = sentFormerNames.get(l.id);
+        l.formerNames = l.formerNames.filter(n => !sent.includes(n));
+        if (!l.formerNames.length) delete l.formerNames;
+      }
+    });
     syncLog(`pushListsToSupabase: ok — ${lists.length} lists`, 'ok');
     state.syncStatus = 'connected';
     await markClean();
@@ -732,12 +755,18 @@ export async function pushListsToSupabase(skipPull = false) {
   }
 }
 
-export async function deleteListFromSupabase(listName) {
+// listNames: the list's name, plus any former names a pending rename hasn't
+// removed from the cloud yet. The cloud rows are deleted *before* the pull:
+// pulling first would find the still-present row, see no local list with
+// that name, and re-add the list that was just deleted.
+export async function deleteListFromSupabase(...listNames) {
   if (!state.supabaseUrl || !state.supabaseKey) return;
   try {
+    for (const name of listNames.filter(Boolean)) {
+      await supabaseFetch(`/reddit_item_lists?list_name=eq.${encodeURIComponent(name)}`, 'DELETE', null);
+      await supabaseFetch(`/reddit_lists?name=eq.${encodeURIComponent(name)}`, 'DELETE', null);
+    }
     await deltaPullBeforePush();
-    await supabaseFetch(`/reddit_item_lists?list_name=eq.${encodeURIComponent(listName)}`, 'DELETE', null);
-    await supabaseFetch(`/reddit_lists?name=eq.${encodeURIComponent(listName)}`, 'DELETE', null);
     await markClean();
   } catch(e) { console.warn('List delete from cloud failed:', e.message); }
 }

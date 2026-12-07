@@ -5,6 +5,24 @@ Newest releases at the top.
 
 ---
 
+## [0.10.0.2] – 2026-12-07
+### Fixed
+- **List edits didn't stick.** Ticking "Show as tag chip" (or changing the tag
+  name) in Edit List was undone as soon as you pressed Save, locally and in the
+  cloud. Saving a list first pulls from the cloud, and that pull copied the old
+  cloud version of the list over the change just made; the push then uploaded
+  the old version. The same thing undid renames, "Save over" from search,
+  adding/removing items in a static list, made a second new list in a session
+  disappear, and brought a deleted list back. Lists with unpushed changes are
+  now left alone by pulls until they've been pushed (also when the push fails
+  offline — the retry delivers them).
+- **Renaming a list** now removes the old name from the cloud instead of the
+  old name coming back on the next sync.
+- **Lists → + New → ✦ Smart list** threw an error (`existingListId is not
+  defined`) instead of opening the dialog.
+
+---
+
 ## [0.10.0.1] – 2026-11-18 (userscript 1.1.0)
 ### Fixed
 - **Userscript "Refresh scores & details" failed on new Reddit** with a

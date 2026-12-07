@@ -223,13 +223,13 @@ export function showCreateList(type) {
       </div>
       <div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px;margin-top:4px">
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:8px">
-          <input type="checkbox" id="list-is-tag" ${existingListId && state.lists.find(l=>l.id===existingListId)?.isTag ? 'checked' : ''} style="width:16px;height:16px">
+          <input type="checkbox" id="list-is-tag" style="width:16px;height:16px">
           <span style="font-size:13px;font-weight:600">Show as tag chip</span>
         </label>
         <span style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:8px">Pins this smart list to the tag tray above search results for one-tap filtering. Also groups it under 🏷 Tags in the Lists tab.</span>
         <div class="form-group" style="margin:0">
           <label style="font-size:11px">Short tag name (optional)</label>
-          <input class="input" id="list-tag-name" value="${escHtml(existingListId && state.lists.find(l=>l.id===existingListId)?.tagName || '')}" placeholder="e.g. js, audio, fav" style="font-size:13px">
+          <input class="input" id="list-tag-name" placeholder="e.g. js, audio, fav" style="font-size:13px">
           <span style="font-size:11px;color:var(--text-muted)">Shown as #name in the tag tray. Uses list name if blank.</span>
         </div>
       </div>

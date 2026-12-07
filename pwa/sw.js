@@ -1,4 +1,4 @@
-const VERSION = '0.10.0.1';
+const VERSION = '0.10.0.2';
 const CACHE = `reddivault-${VERSION}`;
 
 const ASSETS = [
